@@ -45,6 +45,9 @@ class SpeechHandle:
         self._allow_interruptions = allow_interruptions
         self._interruption_holds = 0
         self._interruption_holds_restore = allow_interruptions
+        # a drain lifts the holds' protection so its cancellable tools can be cancelled;
+        # the holds themselves stay counted until their owners release them
+        self._interruption_holds_suspended = False
         self._input_details = input_details
 
         self._interrupt_fut = asyncio.Future[None]()
@@ -164,16 +167,44 @@ class SpeechHandle:
         """
         if self._interruption_holds == 0:
             self._interruption_holds_restore = self._allow_interruptions
-            self.allow_interruptions = False
+            if not self._interruption_holds_suspended:
+                self.allow_interruptions = False
 
         self._interruption_holds += 1
 
     def _release_interruptions(self) -> None:
         self._interruption_holds -= 1
         if self._interruption_holds == 0:
+            self._interruption_holds_suspended = False
             # a forced interrupt lands regardless of the hold, and leaves nothing to restore
             with contextlib.suppress(RuntimeError):
                 self.allow_interruptions = self._interruption_holds_restore
+
+    def _suspend_interruption_holds(self) -> None:
+        """Temporarily lift every active hold so a draining executor can cancel the
+        tools anchored to this speech.
+
+        A drain is teardown: keeping the protection up makes ``cancel()`` refuse the
+        cancellable tools the user's interruption is asking to stop, so the TTS they
+        talked over keeps playing. The holds themselves stay counted, so their owners
+        still restore the original value through :meth:`_release_interruptions`; only
+        the protection is dropped for the drain's duration. A no-op without active
+        holds, and idempotent while a drain is in flight.
+        """
+        if self._interruption_holds == 0 or self._interruption_holds_suspended:
+            return
+        self._interruption_holds_suspended = True
+        self.allow_interruptions = True
+
+    def _resume_interruption_holds(self) -> None:
+        """Re-arm the protection lifted by :meth:`_suspend_interruption_holds`, unless
+        the speech was interrupted (or finished) while the drain ran — in that case the
+        holds' own release leaves the handle to its terminal state."""
+        if not self._interruption_holds_suspended:
+            return
+        self._interruption_holds_suspended = False
+        if self._interruption_holds > 0 and not self.interrupted and not self.done():
+            self.allow_interruptions = False
 
     @property
     def chat_items(self) -> list[llm.ChatItem]:

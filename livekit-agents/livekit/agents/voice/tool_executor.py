@@ -226,16 +226,22 @@ def _duplicate_key(
     fnc_name: str,
     scope: DuplicateScope,
     raw_arguments: dict[str, Any],
-) -> tuple[str, str | None]:
-    """The identity a call is deduplicated on. Always name-scoped, so two tools
-    can never collide; under ``"name"`` equality reduces to name equality.
+) -> tuple[str | None, str, str | None]:
+    """The identity a call is deduplicated on. Always (agent, name)-scoped, so two
+    tools, or the same tool name owned by two agents, can never collide; under
+    ``"name"`` equality reduces to (agent, name) equality.
+
+    The first element is the owning agent's id (``None`` when no agent is resolvable,
+    e.g. bare unit-test contexts): calls started under different agents never match,
+    which keeps a session-scoped executor that survives handoff from treating the new
+    agent's same-named call as the previous agent's in-flight call.
 
     ``"name_and_args"`` compares *validated* arguments, so an optional parameter the
     LLM omitted on one call and passed explicitly on the next still reads as the same
     call (see :func:`validated_arguments`).
     """
     if scope != "name_and_args":
-        return (fnc_name, None)
+        return (None, fnc_name, None)
 
     # the confirm flag is harness state, not an argument
     raw = {k: v for k, v in raw_arguments.items() if k != CONFIRM_DUPLICATE_PARAM}
@@ -243,11 +249,30 @@ def _duplicate_key(
     try:
         # encoding is in the try too: validated values are Python objects, so a type like
         # dict[SomeEnum, int] yields keys json can't encode
-        return (fnc_name, _canonical_args(validated_arguments(fnc, raw)))
+        return (None, fnc_name, _canonical_args(validated_arguments(fnc, raw)))
     except Exception:
         # the call raises ToolError on its own later; key on what was sent, which always
         # encodes, rather than failing the guard here
-        return (fnc_name, _canonical_args(raw))
+        return (None, fnc_name, _canonical_args(raw))
+
+
+def _task_owner_agent(run_ctx: RunContext) -> Agent | None:
+    """The agent a call is deduplicated against.
+
+    The activity running the call owns its tools; a session-scoped executor has no
+    activity of its own, so the call belongs to the session's current agent. Without
+    this, the executor keeps deduping by bare function name after a handoff and
+    rejects the new agent's same-named call as a duplicate of the previous agent's.
+    """
+    activity = run_ctx._activity
+    if activity is not None:
+        return activity.agent
+    current_agent = getattr(run_ctx.session, "current_agent", None)
+    # duck-typed rather than isinstance: test doubles (MagicMock sessions) expose a
+    # truthy current_agent without being Agent instances, and those keys must stay
+    # un-scoped so existing unit tests keep their name-only identity
+    agent_id = getattr(current_agent, "id", None)
+    return current_agent if isinstance(agent_id, str) else None
 
 
 @dataclass
@@ -256,7 +281,7 @@ class _RunningTask:
     exe_task: asyncio.Task[Any]
     executor: _ToolExecutor
     allow_cancellation: bool
-    duplicate_key: tuple[str, str | None] | None  # None when the tool is on_duplicate="allow"
+    duplicate_key: tuple[str | None, str, str | None] | None  # None when on_duplicate="allow"
 
 
 @dataclass
@@ -346,7 +371,7 @@ class _ToolExecutor:
             confirm_duplicate = bool(raw_arguments.pop(CONFIRM_DUPLICATE_PARAM, False))
 
         # nothing can match an "allow" tool's key: keys are name-scoped, the mode is per tool
-        dup_key: tuple[str, str | None] | None = None
+        dup_key: tuple[str | None, str, str | None] | None = None
         if on_duplicate != "allow":
             # derived AFTER the pop, so a confirming re-call keys like the call it confirms
             dup_key = _duplicate_key(
@@ -355,6 +380,10 @@ class _ToolExecutor:
                 scope=info.duplicate_scope,
                 raw_arguments=raw_arguments,
             )
+            owner_agent = _task_owner_agent(run_ctx)
+            if owner_agent is not None:
+                # same-named tools of two agents dedupe independently, across handoffs too
+                dup_key = (owner_agent.id, dup_key[1], dup_key[2])
 
             duplicate_result = await self._check_duplicate(
                 dup_key, on_duplicate=on_duplicate, confirm_duplicate=confirm_duplicate
@@ -518,36 +547,85 @@ class _ToolExecutor:
         if not task.allow_cancellation:
             raise ToolError(f"Tool call {call_id} is not cancellable")
 
-        if not task.ctx.speech_handle.allow_interruptions:
-            raise ToolError(
-                f"Tool call {call_id} is not cancellable because interruptions are disallowed"
-            )
-        await utils.aio.cancel_and_wait(task.exe_task)
+        # the LLM asks to cancel a live call: respect the speech's interruption
+        # protection, so a tool that disallowed interruptions can't be pulled out from
+        # under a speech that must not be cut. Drain uses cancel_all(), which is
+        # teardown and lifts that protection on purpose.
+        return await self._cancel_tasks([task], lift_holds=False)
+
+    async def _cancel_tasks(self, tasks: list[_RunningTask], *, lift_holds: bool) -> bool:
+        """Cancel every task, waiting for each to reach a terminal state.
+
+        ``lift_holds=True`` (drain) first suspends the interruption holds anchoring the
+        tasks to their speeches: otherwise a held, non-interruptible speech makes
+        cancellation a no-op and the user's interruption can't stop the tool. The
+        protection is re-armed only after every task has settled.
+
+        ``lift_holds=False`` (LLM-driven cancel) keeps the current behavior and refuses
+        a call whose speech disallows interruptions.
+
+        Returns True once every task has settled; an LLM-driven cancel on a protected
+        speech raises ToolError instead of returning.
+        """
+        if not tasks:
+            return True
+
+        if not lift_holds:
+            blocked = [task for task in tasks if not task.ctx.speech_handle.allow_interruptions]
+            if blocked:
+                call_id = blocked[0].ctx.function_call.call_id
+                raise ToolError(
+                    f"Tool call {call_id} is not cancellable because interruptions are disallowed"
+                )
+
+        # distinct speeches: several parallel tools can share one SpeechHandle
+        speeches = {id(task.ctx.speech_handle): task.ctx.speech_handle for task in tasks}
+        if lift_holds:
+            for speech in speeches.values():
+                speech._suspend_interruption_holds()
+
+        try:
+            # cancel_and_wait resolves once every task is actually done, so the holds
+            # and away-timer holds are never released before the terminal state
+            await utils.aio.cancel_and_wait(*(task.exe_task for task in tasks))
+        finally:
+            if lift_holds:
+                for speech in speeches.values():
+                    speech._resume_interruption_holds()
         return True
 
     async def cancel_all(self, *, cancellable_only: bool = False) -> None:
         """Cancel all running tasks. When ``cancellable_only=True``, tasks with
-        ``allow_cancellation=False`` are awaited to completion instead (used by drain)."""
+        ``allow_cancellation=False`` are awaited to completion instead (used by drain).
+
+        The cancellable set goes through the drain path, which lifts interruption holds
+        first; nothing returns until every task has reached a terminal state, so the
+        away-timer holds released from the done callbacks can never fire early."""
         if cancellable_only:
-            to_cancel = [t.exe_task for t in self._running_tasks.values() if t.allow_cancellation]
+            to_cancel = [t for t in self._running_tasks.values() if t.allow_cancellation]
             to_wait = [t.exe_task for t in self._running_tasks.values() if not t.allow_cancellation]
         else:
-            to_cancel = [t.exe_task for t in self._running_tasks.values()]
+            to_cancel = list(self._running_tasks.values())
             to_wait = []
 
         if to_cancel:
-            await utils.aio.cancel_and_wait(*to_cancel)
+            await self._cancel_tasks(to_cancel, lift_holds=cancellable_only)
         if to_wait:
             await asyncio.gather(*to_wait, return_exceptions=True)
 
     async def aclose(self) -> None:
         """Cancel everything and drop any buffered replies."""
         self._pending_updates.clear()
-        tasks = [task.exe_task for task in self._running_tasks.values()]
+        # final teardown: lift interruption holds too, so a protected tool that
+        # survived drain (non-cancellable) can still be stopped on close
+        tool_tasks = list(self._running_tasks.values())
+        other_tasks: list[asyncio.Task[Any]] = []
         if self._reply_task is not None:
-            tasks.append(self._reply_task)
-        if tasks:
-            await utils.aio.cancel_and_wait(*tasks)
+            other_tasks.append(self._reply_task)
+        if tool_tasks:
+            await self._cancel_tasks(tool_tasks, lift_holds=True)
+        if other_tasks:
+            await utils.aio.cancel_and_wait(*other_tasks)
         self._running_tasks.clear()
 
     async def drain(self) -> None:
@@ -743,7 +821,7 @@ class _ToolExecutor:
 
     async def _check_duplicate(
         self,
-        dup_key: tuple[str, str | None],
+        dup_key: tuple[str | None, str, str | None],
         *,
         on_duplicate: DuplicateMode,
         confirm_duplicate: bool | None,
@@ -751,7 +829,7 @@ class _ToolExecutor:
         if on_duplicate == "allow":
             return None
 
-        fnc_name = dup_key[0]
+        fnc_name = dup_key[1]
 
         async with self._duplicate_check_lock:
             running_fnc_calls = [

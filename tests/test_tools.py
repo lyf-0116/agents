@@ -1683,7 +1683,7 @@ async def _key_probe(raw_arguments: dict[str, object]) -> str:
 
 def _key(
     name: str, args: dict[str, Any] | None = None, *, fnc: Any = _key_probe
-) -> tuple[str, str | None]:
+) -> tuple[str | None, str, str | None]:
     """Derive a duplicate key the same way the executor does, so these tests can't
     drift from production canonicalization. ``args=None`` → name-scoped key.
 
@@ -1708,11 +1708,13 @@ def _register_fake(
     allow_cancellation: bool,
     allow_interruptions: bool = True,
     args: dict[str, Any] | None = None,
+    speech_handle: Any = None,
 ):
     """Stub a _RunningTask into the executor so policy methods can be tested
     without choreographing real execute() lifetimes. Caller must clean up the
     returned task via _cleanup_fakes. ``args`` registers the task under an
-    argument-scoped key, mirroring scope="name_and_args"."""
+    argument-scoped key, mirroring scope="name_and_args". Pass a real
+    SpeechHandle as ``speech_handle`` to exercise the hold-lifting drain path."""
     import asyncio as _asyncio
 
     from livekit.agents.voice.tool_executor import _RunningTask
@@ -1725,6 +1727,8 @@ def _register_fake(
 
     exe_task = _asyncio.create_task(_runner(), name=f"fake_{call_id}")
     run_ctx = _make_run_context(call_id=call_id, name=name, allow_interruptions=allow_interruptions)
+    if speech_handle is not None:
+        run_ctx._speech_handle = speech_handle
     executor._running_tasks[call_id] = _RunningTask(
         ctx=run_ctx,
         exe_task=exe_task,
@@ -2101,6 +2105,120 @@ class TestDuplicateScopeThroughExecute:
             gate.set()
             await _asyncio.gather(*calls, return_exceptions=True)
 
+    @pytest.mark.asyncio
+    async def test_same_named_tool_of_two_agents_runs_concurrently(self, _clear_running_tasks):
+        """The session-scoped executor survives agent handoff: the new agent's
+        same-named call must not be deduped against the previous agent's in-flight
+        call. The owner agent's id is part of the duplicate key."""
+        import asyncio as _asyncio
+
+        from livekit.agents.voice.tool_executor import _ToolExecutor
+
+        gate = _asyncio.Event()
+
+        @function_tool(on_duplicate="reject")
+        async def refund() -> str:
+            """Issue a refund."""
+            await gate.wait()
+            return "refunded"
+
+        class AgentA(Agent):
+            pass
+
+        class AgentB(Agent):
+            pass
+
+        agent_a = AgentA(instructions="a")
+        agent_b = AgentB(instructions="b")
+        executor = _ToolExecutor()  # owning_activity=None: session-scoped, survives handoff
+
+        def _ctx_for(call_id: str, agent: Agent):
+            from unittest.mock import MagicMock
+
+            from livekit.agents.llm import FunctionCall
+            from livekit.agents.voice.events import RunContext
+
+            session = MagicMock()
+            session.current_agent = agent
+            return RunContext(
+                session=session,
+                speech_handle=MagicMock(),
+                function_call=FunctionCall(call_id=call_id, name="refund", arguments="{}"),
+            )
+
+        first = _asyncio.create_task(
+            executor.execute(
+                tool=refund,
+                run_ctx=_ctx_for("c1", agent_a),
+                raw_arguments={},
+            )
+        )
+        second = _asyncio.create_task(
+            executor.execute(
+                tool=refund,
+                run_ctx=_ctx_for("c2", agent_b),
+                raw_arguments={},
+            )
+        )
+        try:
+            await _asyncio.sleep(0)
+            # different owners: both admitted even though the tool name is identical
+            assert set(executor._running_tasks) == {"c1", "c2"}
+            gate.set()
+            assert await _asyncio.gather(first, second) == ["refunded", "refunded"]
+        finally:
+            gate.set()
+            await _asyncio.gather(first, second, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_same_agent_same_named_tool_still_deduped(self, _clear_running_tasks):
+        """Adding the agent to the key must not relax dedup within one agent:
+        a second same-named call from the same agent is still rejected."""
+        import asyncio as _asyncio
+
+        from livekit.agents.voice.tool_executor import _ToolExecutor
+
+        gate = _asyncio.Event()
+
+        @function_tool(on_duplicate="reject")
+        async def refund() -> str:
+            """Issue a refund."""
+            await gate.wait()
+            return "refunded"
+
+        agent = Agent(instructions="a", id="agent_a")
+        executor = _ToolExecutor()
+
+        def _ctx_for(call_id: str):
+            from unittest.mock import MagicMock
+
+            from livekit.agents.llm import FunctionCall
+            from livekit.agents.voice.events import RunContext
+
+            session = MagicMock()
+            session.current_agent = agent
+            return RunContext(
+                session=session,
+                speech_handle=MagicMock(),
+                function_call=FunctionCall(call_id=call_id, name="refund", arguments="{}"),
+            )
+
+        first = _asyncio.create_task(
+            executor.execute(tool=refund, run_ctx=_ctx_for("c1"), raw_arguments={})
+        )
+        try:
+            await _asyncio.sleep(0)
+            assert set(executor._running_tasks) == {"c1"}
+            blocked = await _asyncio.wait_for(
+                executor.execute(tool=refund, run_ctx=_ctx_for("c2"), raw_arguments={}),
+                timeout=5,
+            )
+            assert isinstance(blocked, str) and "already running" in blocked
+            assert "c2" not in executor._running_tasks
+        finally:
+            gate.set()
+            await _asyncio.gather(first, return_exceptions=True)
+
 
 class TestCancelAll:
     """cancel_all / drain semantics, exercised with a pre-populated registry."""
@@ -2163,6 +2281,140 @@ class TestCancelAll:
             _RunningTasks.pop(run_ctx.session, None)
             await _cleanup_fakes(t)
 
+    @pytest.mark.asyncio
+    async def test_drain_lifts_interruption_hold_to_cancel_cancellable_tool(self):
+        """The reported bug: a cancellable tool's SpeechHandle still holds the
+        interruption protection (parallel inline tools), so drain's cancel used to
+        raise ToolError and leave every tool running. Drain must suspend the hold,
+        cancel the tool, and re-arm the protection afterwards."""
+        from livekit.agents.voice.speech_handle import SpeechHandle
+        from livekit.agents.voice.tool_executor import _ToolExecutor
+
+        executor = _ToolExecutor()
+        speech = SpeechHandle.create(allow_interruptions=True)
+        speech._hold_interruptions()
+        assert speech.allow_interruptions is False
+
+        t = _register_fake(
+            executor,
+            "a",
+            "tool_x",
+            allow_cancellation=True,
+            allow_interruptions=False,
+            speech_handle=speech,
+        )
+        try:
+            await executor.drain()
+
+            # the held, protected tool was actually stopped
+            assert t.done() and t.cancelled()
+            # the holder still owns its hold and the protection is back on
+            assert speech._interruption_holds == 1
+            assert speech.allow_interruptions is False
+        finally:
+            speech._release_interruptions()
+            await _cleanup_fakes(t)
+
+    @pytest.mark.asyncio
+    async def test_drain_awaits_terminal_state_before_returning(self):
+        """Drain must not resolve until each cancelled task reached its terminal
+        state, so the away-timer hold released from the done callback can't fire
+        while the tool is still winding down."""
+        import asyncio as _asyncio
+
+        from livekit.agents.voice.speech_handle import SpeechHandle
+        from livekit.agents.voice.tool_executor import _RunningTask, _ToolExecutor
+
+        executor = _ToolExecutor()
+        release = _asyncio.Event()
+        cancelled_while_draining = []
+
+        async def _slow_shutdown():
+            try:
+                await _asyncio.Event().wait()
+            except _asyncio.CancelledError:
+                # simulate cleanup that yields before terminating
+                await release.wait()
+
+        speech = SpeechHandle.create(allow_interruptions=True)
+        speech._hold_interruptions()
+        exe_task = _asyncio.create_task(_slow_shutdown(), name="slow_cancel")
+        run_ctx = _make_run_context(call_id="slow", name="tool_x", allow_interruptions=False)
+        run_ctx._speech_handle = speech
+        executor._running_tasks["slow"] = _RunningTask(
+            ctx=run_ctx,
+            exe_task=exe_task,
+            executor=executor,
+            allow_cancellation=True,
+            duplicate_key=_key("tool_x"),
+        )
+
+        async def _drain():
+            await executor.drain()
+            cancelled_while_draining.append(exe_task.done())
+
+        drain_task = _asyncio.create_task(_drain())
+        await _asyncio.sleep(0)
+        await _asyncio.sleep(0)
+        assert not drain_task.done()  # still waiting on the task's terminal state
+
+        release.set()
+        await drain_task
+        assert cancelled_while_draining == [True]
+        speech._release_interruptions()
+
+    @pytest.mark.asyncio
+    async def test_drain_shared_speech_suspends_hold_once(self):
+        """Two parallel tools share one SpeechHandle: suspending is idempotent and
+        resuming re-arms the single hold exactly once."""
+        from livekit.agents.voice.speech_handle import SpeechHandle
+        from livekit.agents.voice.tool_executor import _ToolExecutor
+
+        executor = _ToolExecutor()
+        speech = SpeechHandle.create(allow_interruptions=True)
+        speech._hold_interruptions()
+        first = _register_fake(
+            executor, "a", "tool_a", allow_cancellation=True, speech_handle=speech
+        )
+        second = _register_fake(
+            executor, "b", "tool_b", allow_cancellation=True, speech_handle=speech
+        )
+        try:
+            await executor.drain()
+            assert first.cancelled() and second.cancelled()
+            assert speech._interruption_holds == 1
+            assert speech.allow_interruptions is False
+        finally:
+            speech._release_interruptions()
+            await _cleanup_fakes(first, second)
+
+    @pytest.mark.asyncio
+    async def test_llm_cancel_still_refuses_held_speech(self):
+        """The LLM-facing cancel keeps honoring interruption protection: only the
+        drain/aclose teardown path is allowed to lift the holds."""
+        from livekit.agents.llm.tool_context import ToolError
+        from livekit.agents.voice.speech_handle import SpeechHandle
+        from livekit.agents.voice.tool_executor import _ToolExecutor
+
+        executor = _ToolExecutor()
+        speech = SpeechHandle.create(allow_interruptions=True)
+        speech._hold_interruptions()
+        t = _register_fake(
+            executor,
+            "a",
+            "tool_x",
+            allow_cancellation=True,
+            allow_interruptions=False,
+            speech_handle=speech,
+        )
+        try:
+            with pytest.raises(ToolError, match="interruptions are disallowed"):
+                await executor.cancel("a")
+            assert not t.cancelled()
+        finally:
+            speech._release_interruptions()
+            await _cleanup_fakes(t)
+
 
 class TestToolExecutorLifecycle:
     pytestmark = pytest.mark.usefixtures("_clear_running_tasks")
@@ -2188,6 +2440,74 @@ class TestToolExecutorLifecycle:
         await _asyncio.sleep(0)  # let _on_done fire
         assert run_ctx._executor is None
         assert run_ctx._first_update_fut is None
+
+    @pytest.mark.asyncio
+    async def test_drain_releases_away_hold_only_after_terminal_state(self):
+        """The away-timer hold is taken on execute and released from the task's done
+        callback. Drain waits for the cancelled task's terminal state, so the release
+        can never land while the tool is still shutting down."""
+        import asyncio as _asyncio
+        from unittest.mock import MagicMock
+
+        from livekit.agents.llm import FunctionCall
+        from livekit.agents.voice.events import RunContext
+        from livekit.agents.voice.speech_handle import SpeechHandle
+        from livekit.agents.voice.tool_executor import _ToolExecutor
+
+        release = _asyncio.Event()
+        holds: list[str] = []
+
+        @function_tool(flags=ToolFlag.CANCELLABLE)
+        async def slow_cancel() -> str:
+            """slow"""
+            try:
+                await _asyncio.Event().wait()
+            except _asyncio.CancelledError:
+                await release.wait()
+            return "done"
+
+        session = MagicMock()
+
+        def _create(_owner):
+            holds.append("create")
+
+        def _release(_owner):
+            # the task must already be done when its hold is released
+            holds.append(f"release:done={exe_task.done()}")
+
+        session._create_away_timer_hold.side_effect = _create
+        session._release_away_timer_hold.side_effect = _release
+        session._global_run_state = None
+        session.current_agent = MagicMock()
+        session.current_agent.id = None  # keep the duplicate key un-scoped
+
+        speech = SpeechHandle.create(allow_interruptions=True)
+        speech._hold_interruptions()
+        run_ctx = RunContext(
+            session=session,
+            speech_handle=speech,
+            function_call=FunctionCall(call_id="c1", name="slow_cancel", arguments="{}"),
+        )
+
+        executor = _ToolExecutor()
+        exec_coro = _asyncio.create_task(
+            executor.execute(tool=slow_cancel, run_ctx=run_ctx, raw_arguments={})
+        )
+        await _asyncio.sleep(0)
+        exe_task = executor._running_tasks["c1"].exe_task
+        assert holds == ["create"]
+
+        drain_task = _asyncio.create_task(executor.drain())
+        await _asyncio.sleep(0)
+        await _asyncio.sleep(0)
+        assert not drain_task.done()  # waiting on the task's terminal cleanup
+        assert holds == ["create"]  # the away hold is still up
+
+        release.set()
+        await drain_task
+        await _asyncio.gather(exec_coro, return_exceptions=True)
+        assert holds == ["create", "release:done=True"]
+        speech._release_interruptions()
 
 
 class TestAgentSessionWaitForIdle:
